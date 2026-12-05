@@ -22,6 +22,13 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
     pub fn header_all(&self, name: &str) -> Vec<&str> {
         self.headers
             .iter()
@@ -647,6 +654,22 @@ where
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn header_takes_the_first_case_insensitive_match() {
+        let request = Request {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: vec![
+                ("X-Test".to_string(), "one".to_string()),
+                ("x-test".to_string(), "two".to_string()),
+            ],
+            body: Vec::new(),
+        };
+        assert_eq!(request.header("x-TEST"), Some("one"));
+        assert_eq!(request.header("missing"), None);
+    }
 
     #[test]
     fn detects_a_closed_client() {

@@ -1,17 +1,18 @@
 //! models.dev fallback metadata. The backend endpoints stay authoritative; this
 //! only fills capability fields a backend did not report.
 //!
-//! The full catalogue is ~6 MB and downloads slowly through the TLS shim, so
-//! the live gateway refreshes it in the background and keeps a disk copy. A
-//! stale copy is served immediately while the refresh runs; the first request
-//! after a cold start simply has no enrichment yet.
+//! The full catalogue is ~6.7 MB and downloads slowly through the TLS shim, so
+//! the live gateway refreshes it in the background and keeps a filtered disk
+//! copy with only the routed providers. A stale copy is served immediately
+//! while the refresh runs; a cold start with no disk copy simply has no
+//! enrichment yet.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::client::{HttpClient, Url};
 use crate::config::Config;
@@ -21,6 +22,11 @@ pub const DEFAULT_URL: &str = "https://models.dev/api.json";
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Top-level marker on the compact on-disk cache. The raw payload has provider
+/// names at the top level; the marker keeps the shapes apart in one file.
+const CACHE_KEY: &str = "_paig_cache";
+const CACHE_VERSION: i64 = 1;
 
 pub type Catalogue = HashMap<String, HashMap<String, MdCaps>>;
 
@@ -51,7 +57,7 @@ fn wanted_provider(name: &str) -> bool {
         .any(|(_, provider)| *provider == name)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MdCaps {
     pub context_window: Option<i64>,
     pub max_output_tokens: Option<i64>,
@@ -64,6 +70,8 @@ pub struct MdCaps {
 
 static CACHE: OnceLock<Mutex<Option<(Instant, Option<Arc<Catalogue>>)>>> = OnceLock::new();
 static FETCHING: AtomicBool = AtomicBool::new(false);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static LOAD: Mutex<()> = Mutex::new(());
 
 fn cache() -> &'static Mutex<Option<(Instant, Option<Arc<Catalogue>>)>> {
     CACHE.get_or_init(|| Mutex::new(None))
@@ -100,7 +108,129 @@ fn disk_path() -> PathBuf {
     crate::util::paig_home().join("models-dev.json")
 }
 
+#[cfg(all(target_env = "gnu", not(target_os = "android")))]
+fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+    }
+    // The catalogue DOM is freed but glibc keeps the arena pages attached to
+    // the worker that parsed it; trim hands them back before they reach swap.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(any(not(target_env = "gnu"), target_os = "android"))]
+fn trim_heap() {}
+
+fn cache_version(value: &Value) -> Option<i64> {
+    value.get(CACHE_KEY).and_then(Value::as_i64)
+}
+
+fn cache_is_compact(value: &Value) -> bool {
+    cache_version(value) == Some(CACHE_VERSION)
+}
+
+fn caps_to_value(caps: &MdCaps) -> Value {
+    let mut out = Value::obj();
+    if let Some(value) = caps.context_window {
+        out.insert("context", Value::Int(value));
+    }
+    if let Some(value) = caps.max_output_tokens {
+        out.insert("output", Value::Int(value));
+    }
+    if let Some(value) = caps.supports_function_calling {
+        out.insert("tool_call", Value::Bool(value));
+    }
+    if let Some(value) = caps.supports_reasoning {
+        out.insert("reasoning", Value::Bool(value));
+    }
+    if let Some(value) = caps.supports_vision {
+        out.insert("vision", Value::Bool(value));
+    }
+    if let Some(value) = caps.input_cost_per_token {
+        out.insert("input_cost", Value::Float(value));
+    }
+    if let Some(value) = caps.output_cost_per_token {
+        out.insert("output_cost", Value::Float(value));
+    }
+    out
+}
+
+fn caps_from_value(value: &Value) -> Option<MdCaps> {
+    value.as_object()?;
+    let caps = MdCaps {
+        context_window: value.get("context").and_then(Value::as_i64),
+        max_output_tokens: value.get("output").and_then(Value::as_i64),
+        supports_function_calling: value.get("tool_call").and_then(Value::as_bool),
+        supports_reasoning: value.get("reasoning").and_then(Value::as_bool),
+        supports_vision: value.get("vision").and_then(Value::as_bool),
+        input_cost_per_token: value.get("input_cost").and_then(Value::as_f64),
+        output_cost_per_token: value.get("output_cost").and_then(Value::as_f64),
+    };
+    let empty = caps.context_window.is_none()
+        && caps.max_output_tokens.is_none()
+        && caps.supports_function_calling.is_none()
+        && caps.supports_reasoning.is_none()
+        && caps.supports_vision.is_none()
+        && caps.input_cost_per_token.is_none()
+        && caps.output_cost_per_token.is_none();
+    // An entry with no usable field can never fill anything in.
+    (!empty).then_some(caps)
+}
+
+fn catalogue_to_value(cat: &Catalogue) -> Value {
+    let mut root = Value::obj();
+    root.insert(CACHE_KEY, Value::Int(CACHE_VERSION));
+    let mut providers: Vec<_> = cat.iter().collect();
+    providers.sort_by(|a, b| a.0.cmp(b.0));
+    for (provider, models) in providers {
+        let mut by_id = Value::obj();
+        let mut rows: Vec<_> = models.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        for (id, caps) in rows {
+            by_id.insert(id.as_str(), caps_to_value(caps));
+        }
+        let mut entry = Value::obj();
+        entry.insert("models", by_id);
+        root.insert(provider.as_str(), entry);
+    }
+    root
+}
+
+fn parse_compact_catalogue(value: &Value) -> Option<Catalogue> {
+    if !cache_is_compact(value) {
+        return None;
+    }
+    let providers = value.as_object()?;
+    let mut out = HashMap::with_capacity(PROVIDER_PREFIXES.len());
+    for (provider, entry) in providers {
+        if !wanted_provider(provider) {
+            continue;
+        }
+        let Some(models) = entry.get("models").and_then(Value::as_object) else {
+            continue;
+        };
+        let mut by_id = HashMap::with_capacity(models.len());
+        for (id, caps) in models {
+            if let Some(caps) = caps_from_value(caps) {
+                by_id.insert(id.clone(), caps);
+            }
+        }
+        if !by_id.is_empty() {
+            out.insert(provider.clone(), by_id);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub fn catalogue(config: &Config, client: &HttpClient) -> Option<Arc<Catalogue>> {
+    if let Some(hit) = cached() {
+        return hit;
+    }
+    // Single-flight the cold load: concurrent /v1/models requests must not
+    // each parse the 6.7 MB payload into their own worker arena.
+    let _load = LOAD.lock().ok();
     if let Some(hit) = cached() {
         return hit;
     }
@@ -109,7 +239,7 @@ pub fn catalogue(config: &Config, client: &HttpClient) -> Option<Arc<Catalogue>>
         return None;
     }
     if config.models_dev.blocking {
-        let found = fetch(url, client).map(|(list, _)| Arc::new(list));
+        let found = fetch(url, client).map(Arc::new);
         store(found.clone());
         return found;
     }
@@ -138,9 +268,9 @@ fn refresh(url: &str) {
         let client = HttpClient::new(Duration::from_secs(60));
         let found = fetch(&url, &client);
         match found {
-            Some((list, body)) => {
+            Some(list) => {
                 if url == DEFAULT_URL {
-                    write_disk(&body);
+                    write_catalogue(&list);
                 }
                 store(Some(Arc::new(list)));
             }
@@ -156,25 +286,55 @@ fn load_disk() -> Option<(bool, Catalogue)> {
 
 fn load_disk_at(path: &Path) -> Option<(bool, Catalogue)> {
     let meta = fs::metadata(path).ok()?;
-    let age = meta.modified().ok()?.elapsed().unwrap_or(Duration::MAX);
+    let modified = meta.modified().ok();
+    let age = modified
+        .and_then(|at| at.elapsed().ok())
+        .unwrap_or(Duration::MAX);
     let body = fs::read(path).ok()?;
     let value = Value::parse(&body).ok()?;
-    let list = parse_catalogue(&value)?;
+    let marked = value.get(CACHE_KEY).is_some();
+    if marked && !cache_is_compact(&value) {
+        // A newer compact version is a cache miss, never a raw payload: the
+        // two shapes share field names and would half-parse.
+        return None;
+    }
+    let list = if marked {
+        parse_compact_catalogue(&value)?
+    } else {
+        parse_catalogue(&value)?
+    };
+    drop(value);
+    drop(body);
+    if !marked {
+        // One-time migration from the raw 6.7 MB payload. Keep the original
+        // download time: freshness describes the source, not the rewrite.
+        write_catalogue_at(path, &list, modified);
+        trim_heap();
+    }
     Some((age < TTL, list))
 }
 
-fn write_disk(body: &[u8]) {
-    write_disk_at(&disk_path(), body);
+fn write_catalogue(cat: &Catalogue) {
+    write_catalogue_at(&disk_path(), cat, None);
 }
 
-fn write_disk_at(path: &Path, body: &[u8]) {
-    let tmp = path.with_extension("json.tmp");
+fn write_catalogue_at(path: &Path, cat: &Catalogue, modified: Option<SystemTime>) {
+    let body = catalogue_to_value(cat).stringify();
+    // Migration can run in several pooled workers at once; a shared tmp name
+    // would let two writers truncate and interleave the same file.
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     if fs::write(&tmp, body).is_ok() {
+        if let Some(at) = modified {
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&tmp) {
+                let _ = file.set_times(fs::FileTimes::new().set_modified(at));
+            }
+        }
         let _ = fs::rename(&tmp, path);
     }
 }
 
-fn fetch(url: &str, client: &HttpClient) -> Option<(Catalogue, Vec<u8>)> {
+fn fetch(url: &str, client: &HttpClient) -> Option<Catalogue> {
     let url = Url::parse(url).ok()?;
     let started = Instant::now();
     let mut response = client
@@ -196,7 +356,10 @@ fn fetch(url: &str, client: &HttpClient) -> Option<(Catalogue, Vec<u8>)> {
         body.len()
     );
     let list = parse_catalogue(&value)?;
-    Some((list, body))
+    drop(value);
+    drop(body);
+    trim_heap();
+    Some(list)
 }
 
 fn parse_catalogue(value: &Value) -> Option<Catalogue> {
@@ -319,6 +482,18 @@ pub fn enrich_model(entry: &mut Value, md: &MdCaps) {
 mod tests {
     use super::*;
 
+    fn temp_cache(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "paig-md-test-{}-{}-{}",
+            std::process::id(),
+            crate::util::now_unix(),
+            name
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models-dev.json");
+        (dir, path)
+    }
+
     fn sample() -> Catalogue {
         let value = Value::parse_str(
             r#"{
@@ -415,23 +590,24 @@ mod tests {
 
     #[test]
     fn disk_cache_roundtrips_and_expires() {
-        let dir = std::env::temp_dir().join(format!(
-            "paig-md-test-{}-{}",
-            std::process::id(),
-            crate::util::now_unix()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("models-dev.json");
+        let (dir, path) = temp_cache("raw");
         let body = br#"{"commandcode":{"models":{"m":{
             "limit":{"context":7},
             "modalities":{"input":["text","image"]}
         }}}}"#;
-        write_disk_at(&path, body);
+        fs::write(&path, body).unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
         let (fresh, cat) = load_disk_at(&path).unwrap();
         assert!(fresh);
         let entry = lookup(&cat, "commandcode", "m").unwrap();
         assert_eq!(entry.context_window, Some(7));
         assert_eq!(entry.supports_vision, Some(true));
+
+        // The raw payload is migrated in place, keeping its download time.
+        let stored = Value::parse(&fs::read(&path).unwrap()).unwrap();
+        assert!(cache_is_compact(&stored));
+        assert!(stored.get("models").is_none());
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
 
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
@@ -439,6 +615,50 @@ mod tests {
             .unwrap();
         let (fresh, _) = load_disk_at(&path).unwrap();
         assert!(!fresh);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_cache_roundtrips_every_capability() {
+        let cat = sample();
+        let back = parse_compact_catalogue(&catalogue_to_value(&cat)).unwrap();
+        assert_eq!(back, cat);
+        // Serialization is deterministic: providers and model ids are sorted.
+        assert_eq!(
+            catalogue_to_value(&cat).stringify(),
+            catalogue_to_value(&back).stringify()
+        );
+    }
+
+    #[test]
+    fn compact_cache_skips_empty_models() {
+        let value = Value::parse_str(
+            r#"{"_paig_cache":1,"commandcode":{"models":{
+                "empty":{},
+                "context-only":{"context":7}
+            }}}"#,
+        )
+        .unwrap();
+        let cat = parse_compact_catalogue(&value).unwrap();
+        assert!(lookup(&cat, "commandcode", "empty").is_none());
+        assert_eq!(
+            lookup(&cat, "commandcode", "context-only")
+                .unwrap()
+                .context_window,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn compact_cache_rejects_an_unknown_version() {
+        let mut value = catalogue_to_value(&sample());
+        value.insert(CACHE_KEY, Value::Int(CACHE_VERSION + 1));
+        assert!(!cache_is_compact(&value));
+        assert!(parse_compact_catalogue(&value).is_none());
+
+        let (dir, path) = temp_cache("version");
+        fs::write(&path, value.stringify()).unwrap();
+        assert!(load_disk_at(&path).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

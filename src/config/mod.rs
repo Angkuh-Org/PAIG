@@ -31,7 +31,12 @@ pub const DEFAULT_OPENCODE_MODELS: &[&str] = &[
     "pulse-alpha-free",
 ];
 
-pub const DEFAULT_OPENCODE_GO_MODELS: &[&str] = &["beam-free", "crouton-alpha-free", "iceman-contributor-free"];
+pub const DEFAULT_OPENCODE_GO_MODELS: &[&str] = &[
+    "beam-free",
+    "crouton-alpha-free",
+    "deepseek-v4.1-flash",
+    "iceman-contributor-free",
+];
 
 /// Models probed 2026-10-28 that this account cannot use (403
 /// MODEL_NOT_IN_PLAN) or that are dead upstream (404/502). Override the whole
@@ -107,6 +112,9 @@ pub struct OpencodeConfig {
     pub version: String,
     pub models: Vec<String>,
     pub go_models: Vec<String>,
+    pub free_shape: String,
+    pub work_dir: String,
+    pub project_id: String,
     pub timeout_ms: i64,
 }
 
@@ -201,6 +209,9 @@ impl Config {
                 version: DEFAULT_OPENCODE_VERSION.to_string(),
                 models: DEFAULT_OPENCODE_MODELS.iter().map(|s| s.to_string()).collect(),
                 go_models: DEFAULT_OPENCODE_GO_MODELS.iter().map(|s| s.to_string()).collect(),
+                free_shape: "agent".to_string(),
+                work_dir: String::new(),
+                project_id: String::new(),
                 timeout_ms: 180_000,
             },
             kilo: KiloConfig {
@@ -277,6 +288,9 @@ impl Config {
         oc.insert("version", Value::string(&self.opencode.version));
         oc.insert("models", list_to_value(&self.opencode.models));
         oc.insert("goModels", list_to_value(&self.opencode.go_models));
+        oc.insert("freeShape", Value::string(&self.opencode.free_shape));
+        oc.insert("workDir", Value::string(&self.opencode.work_dir));
+        oc.insert("projectId", Value::string(&self.opencode.project_id));
         oc.insert("timeoutMs", Value::Int(self.opencode.timeout_ms));
         root.insert("opencode", oc);
 
@@ -346,12 +360,16 @@ const ENV_MAP: &[EnvSpec] = &[
     EnvSpec { name: "CC_CLI_VERSION", dotted: "commandCode.headers.x-command-code-version", kind: "string" },
     EnvSpec { name: "CC_CLI_ENVIRONMENT", dotted: "commandCode.headers.x-cli-environment", kind: "string" },
     EnvSpec { name: "CC_TASTE_LEARNING", dotted: "commandCode.headers.x-taste-learning", kind: "string" },
-    EnvSpec { name: "OPENCODE_API_KEY", dotted: "opencode.apiKey", kind: "string" },
-    EnvSpec { name: "OPENCODE_API_KEY_FILE", dotted: "opencode.apiKeyFile", kind: "string" },
+    EnvSpec { name: "OPENCODE_ZEN_API_KEY", dotted: "opencode.apiKey", kind: "string" },
+    EnvSpec { name: "OPENCODE_GO_API_KEY", dotted: "opencode.apiKey", kind: "string" },
+    EnvSpec { name: "OPENCODE_ZEN_API_KEY_FILE", dotted: "opencode.apiKeyFile", kind: "string" },
     EnvSpec { name: "OPENCODE_BIN", dotted: "opencode.bin", kind: "string" },
     EnvSpec { name: "OPENCODE_VERSION", dotted: "opencode.version", kind: "string" },
     EnvSpec { name: "OPENCODE_MODELS", dotted: "opencode.models", kind: "list" },
     EnvSpec { name: "OPENCODE_GO_MODELS", dotted: "opencode.goModels", kind: "list" },
+    EnvSpec { name: "OPENCODE_FREE_SHAPE", dotted: "opencode.freeShape", kind: "string" },
+    EnvSpec { name: "OPENCODE_WORK_DIR", dotted: "opencode.workDir", kind: "string" },
+    EnvSpec { name: "OPENCODE_PROJECT_ID", dotted: "opencode.projectId", kind: "string" },
     EnvSpec { name: "OPENCODE_TIMEOUT_MS", dotted: "opencode.timeoutMs", kind: "integer" },
     EnvSpec { name: "KILO_API_KEY", dotted: "kilo.apiKey", kind: "string" },
     EnvSpec { name: "KILO_ALL_MODELS", dotted: "kilo.allModels", kind: "boolean" },
@@ -647,6 +665,40 @@ fn normalize(config: &mut Value, cwd: &Path, base: &Config, warnings: &mut Vec<S
     out.opencode.go_models = go_models
         .filter(|list| !list.is_empty())
         .unwrap_or_else(|| DEFAULT_OPENCODE_GO_MODELS.iter().map(|s| s.to_string()).collect());
+    out.opencode.free_shape = string_at(config, "opencode.freeShape", "agent")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(out.opencode.free_shape.as_str(), "agent" | "title") {
+        warnings.push(format!(
+            "opencode.freeShape {:?} is not agent or title; using agent",
+            out.opencode.free_shape
+        ));
+        out.opencode.free_shape = "agent".to_string();
+    }
+    let work_dir = string_at(config, "opencode.workDir", "");
+    out.opencode.work_dir = if work_dir.is_empty() {
+        String::new()
+    } else {
+        let expanded = if work_dir.starts_with('~') {
+            util::expand_home(&work_dir).to_string_lossy().to_string()
+        } else {
+            work_dir
+        };
+        util::resolve_path(cwd, &expanded).to_string_lossy().to_string()
+    };
+    out.opencode.project_id = string_at(config, "opencode.projectId", "")
+        .trim()
+        .to_ascii_lowercase();
+    if !out.opencode.project_id.is_empty()
+        && (out.opencode.project_id.len() != 40
+            || !out.opencode.project_id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        warnings.push(
+            "opencode.projectId must be 40 hex characters; deriving it from opencode.workDir"
+                .to_string(),
+        );
+        out.opencode.project_id.clear();
+    }
     out.opencode.timeout_ms = int_at(config, "opencode.timeoutMs", 180_000);
 
     out.kilo.base_url = string_at(config, "kilo.baseUrl", "https://ai-gateway.kilo.ai/api/v1")
@@ -1096,8 +1148,8 @@ fn credential_status(
     let opencode = configured(
         &config.opencode.api_key,
         &config.opencode.api_key_file,
-        &["OPENCODE_API_KEY"],
-        &["OPENCODE_API_KEY_FILE"],
+        &["OPENCODE_ZEN_API_KEY", "OPENCODE_GO_API_KEY"],
+        &["OPENCODE_ZEN_API_KEY_FILE"],
     );
     let kilo = configured(&config.kilo.api_key, "", &["KILO_API_KEY"], &[]);
     let bob = configured(
@@ -1121,7 +1173,7 @@ fn credential_status(
         (
             "opencode",
             if opencode { "configured" } else { "free-only" },
-            "Go models need OPENCODE_API_KEY",
+            "Go models need OPENCODE_GO_API_KEY",
         ),
         (
             "kilo",
@@ -1197,7 +1249,7 @@ pub fn validate_config(config: &Config) -> (Vec<String>, Vec<String>) {
         .any(|(_, state, _)| *state == "configured")
     {
         warnings.push(
-            "no backend credentials configured; only keyless free models (OpenCode, Kilo) will work; set CC_API_KEY, OPENCODE_API_KEY, KILO_API_KEY, PAIG_BOB_API_KEY, or PAIG_MISTRAL_API_KEY".to_string(),
+            "no backend credentials configured; only keyless free models (OpenCode, Kilo) will work; set CC_API_KEY, OPENCODE_GO_API_KEY, KILO_API_KEY, PAIG_BOB_API_KEY, or PAIG_MISTRAL_API_KEY".to_string(),
         );
     }
     (errors, warnings)
@@ -1737,6 +1789,19 @@ mod tests {
         assert_eq!(base.get("a").unwrap().get("c").unwrap().as_i64(), Some(2));
         assert_eq!(base.get("keep").unwrap().as_str(), Some("x"));
         assert_eq!(base.get("new").unwrap().as_bool(), Some(true));
+    }
+
+    #[test]
+    fn opencode_zen_and_go_api_key_env_precedence() {
+        let mut root = Value::obj();
+        let mut env = HashMap::new();
+        env.insert("OPENCODE_ZEN_API_KEY".to_string(), "zen".to_string());
+        env.insert("OPENCODE_GO_API_KEY".to_string(), "go".to_string());
+        apply_env(&mut root, &env);
+        assert_eq!(
+            get_path(&root, "opencode.apiKey").and_then(Value::as_str),
+            Some("go")
+        );
     }
 
     #[test]

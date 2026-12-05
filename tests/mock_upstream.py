@@ -173,6 +173,17 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw or b"{}")
             except Exception:
                 body = {}
+            text = json.dumps(body)
+            print(
+                "CHAT: model=%s tools=%s free=%s probe=%s"
+                % (
+                    body.get("model", ""),
+                    "tools" in body,
+                    "You name conversations" in text,
+                    "tools-probe" in text,
+                ),
+                flush=True,
+            )
             if body.get("stream") is True:
                 self.send_body(200, "text/event-stream", OPENAI_SSE)
             else:

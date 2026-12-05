@@ -133,7 +133,7 @@ with HTTP 400 (`model_unrouted`); there is no default backend.
 | Model id | Backend | Credential |
 | --- | --- | --- |
 | `opencode/<id>`, `oc/<id>` (also `opencode:<id>`) | OpenCode free | none |
-| `opencode-go/<id>` | OpenCode Go | `OPENCODE_API_KEY` / `OPENCODE_API_KEY_FILE` / `opencode auth export` |
+| `opencode-go/<id>` | OpenCode Go | `OPENCODE_GO_API_KEY` (Zen name `OPENCODE_ZEN_API_KEY` / file `OPENCODE_ZEN_API_KEY_FILE`); `opencode auth export` only as a fallback |
 | `kilo-free/<id>` | Kilo free | none; only ids ending in `:free` |
 | `kilo/<id>`, `kilocode/<id>` | Kilo keyed | `KILO_API_KEY` (required) |
 | `bob/<id>` | IBM Bob | `PAIG_BOB_API_KEY` / `PAIG_BOB_API_KEY_FILE` |

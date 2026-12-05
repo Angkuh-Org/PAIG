@@ -28,7 +28,10 @@
     "apiKeyFile": "",
     "bin": "",
     "models": ["beam-free", "big-pickle", "crouton-alpha-free", "deepseek-v4.1-flash-free", "flint-40b-free", "glm-5.3-flash-free", "mimo-v2.6-flash-free", "nemotron-3.5-lightning-free", "nemotron-3.5-super-vl-free", "pulse-alpha-free"],
-    "goModels": ["beam-free", "crouton-alpha-free", "iceman-contributor-free"],
+    "goModels": ["beam-free", "crouton-alpha-free", "deepseek-v4.1-flash", "iceman-contributor-free"],
+    "freeShape": "agent",
+    "workDir": "",
+    "projectId": "",
     "timeoutMs": 180000
   },
   "kilo": {

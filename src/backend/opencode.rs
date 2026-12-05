@@ -2,6 +2,7 @@
 //! `opencode-go/*` uses the stored OpenCode Go credential. Session ids are
 //! derived, so a restart loses no mapping; the caller must resend history.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, CString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -310,6 +311,35 @@ const FREE_ENVELOPE_PREFIX: &str = "Here is the first message of the conversatio
 const FREE_ENVELOPE_SUFFIX: &str = "\n</message>\n\nReply with only the title.";
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+/// OpenCode 2's core tools. Zen's free tier wants all five offered by these
+/// exact names and parameter schemas; a tool with no parameters is rejected
+/// with 403 FreeTierError, and 1.x's `bash` is not accepted.
+const FREE_CORE_TOOLS: &[(&str, &str)] = &[
+    (
+        "edit",
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"oldString":{"type":"string","description":"Exact text to find and replace"},"newString":{"type":"string","description":"Text to replace oldString with (must differ from oldString)"},"replaceAll":{"type":"boolean","description":"Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."}},"required":["path","oldString","newString"],"additionalProperties":false}"#,
+    ),
+    (
+        "glob",
+        r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern to match files against"},"path":{"type":"string","description":"Directory to search. Defaults to the current working directory."},"hidden":{"type":"boolean","description":"Include hidden files and directories (default: false)."},"limit":{"type":"integer","exclusiveMinimum":0,"description":"Maximum number of matching files to return (default: 100)"}},"required":["pattern"],"additionalProperties":false}"#,
+    ),
+    (
+        "grep",
+        r#"{"type":"object","properties":{"pattern":{"type":"string","minLength":1,"description":"Regular expression or literal text to match in file contents."},"path":{"type":"string","description":"File or directory to search. Defaults to the current working directory."},"include":{"type":"string","description":"Glob pattern to filter files (for example, \"*.js\" or \"*.{ts,tsx}\")"},"literal":{"type":"boolean","description":"Treat `pattern` as exact text instead of a regular expression (default: false)."},"caseSensitive":{"type":"boolean","description":"Use case-sensitive matching (default: true)."},"limit":{"type":"integer","exclusiveMinimum":0,"description":"Maximum number of matching lines to return (default: 100)"}},"required":["pattern"],"additionalProperties":false}"#,
+    ),
+    (
+        "read",
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"File or directory to read"},"offset":{"type":"integer","minimum":0,"description":"The line or directory entry to start reading from (1-based)"},"limit":{"type":"integer","minimum":0,"description":"The maximum number of lines or directory entries to read (defaults to and capped at 2000)"}},"required":["path"],"additionalProperties":false}"#,
+    ),
+    (
+        "shell",
+        r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command string to execute"},"workdir":{"type":"string","description":"Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead."},"timeout":{"type":"integer","minimum":0,"description":"Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to 120000 for foreground commands. Background commands have no timeout by default."},"background":{"type":"boolean","description":"Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion."}},"required":["command"],"additionalProperties":false}"#,
+    ),
+];
+const FREE_STUB_DESCRIPTION: &str = "Not available in this session. Never call this tool.";
+const FREE_STUB_NOTE: &str = "(The model asked for a tool this session doesn't have.)";
+
+
 /// The free transport is compiled into the gateway. The C shim speaks the
 /// same metadata/body protocol the old sidecar used, but over a socketpair:
 /// no process, no Bun runtime, and no CLI fallback.
@@ -320,6 +350,7 @@ struct FreeSession {
 }
 
 static FREE_SESSION: OnceLock<Mutex<FreeSession>> = OnceLock::new();
+static TOOLS_STRIPPED_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn free_session_cache() -> &'static Mutex<FreeSession> {
     FREE_SESSION.get_or_init(|| {
@@ -576,10 +607,13 @@ fn zen_request(
     ensure_zen_ca();
 
     // TODO(perf): every free request opens a fresh TCP+TLS+ML-KEM handshake
-    // plus a socketpair and worker thread. Measure the handshake share first;
-    // if it dominates, reuse a persistent worker or a pooled connection. Trap:
-    // the C shim owns per-connection TLS state and the cancel fd, so reuse
-    // must reset stream state and survive a mid-stream cancel/reconnect.
+    // plus a socketpair and worker thread. Measured 2026-12-05: the embedded
+    // CA bundle's PEM parse alone is 40.9M Ir, 65% of a 500-delta stream
+    // phase (mbedtls_base64_decode), so the handshake dominates before the
+    // first delta. Cache the parsed chain or reuse the ssl config, then
+    // revisit connection reuse. Trap: the C shim owns per-connection TLS
+    // state and the cancel fd, so reuse must reset stream state and survive a
+    // mid-stream cancel/reconnect.
     let (mut rust_end, c_end) = UnixStream::pair()
         .map_err(|error| format!("cannot create free transport socketpair: {error}"))?;
     let (cancel_tx, cancel_rx) = UnixStream::pair()
@@ -912,6 +946,623 @@ fn inject_free_marker(payload: &mut Value) {
         .map(|index| index + 1)
         .unwrap_or(0);
     messages.insert(index, marker);
+}
+
+/// Rewrite a caller payload into the title-shaped request the free route
+/// accepts. `tools` is dropped first: measured 2026-11-17, the same body and
+/// transport returns 200 without tools and 429 with them. A caller that
+/// requires a tool is refused instead of getting silent text back.
+#[derive(Debug)]
+struct FreeShapeError {
+    message: String,
+    code: &'static str,
+}
+
+fn shape_free_payload(payload: &mut Value) -> Result<(), FreeShapeError> {
+    let forced = match payload.get("tool_choice") {
+        Some(Value::Str(choice)) => choice == "required",
+        Some(Value::Object(_)) => true,
+        _ => false,
+    };
+    if forced {
+        return Err(FreeShapeError {
+            message: "OpenCode free models cannot call tools; use opencode-go/* when a tool call is required"
+                .to_string(),
+            code: "free_tools_unsupported",
+        });
+    }
+    if payload.get("tools").is_some() && !TOOLS_STRIPPED_LOGGED.swap(true, Ordering::Relaxed) {
+        let model = payload
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("opencode free");
+        logw!("{model}: dropping tools for the title-shaped free route");
+    }
+    payload.remove("tools");
+    payload.remove("tool_choice");
+    flatten_free_history(payload).map_err(|message| FreeShapeError {
+        message,
+        code: "free_history_text_only",
+    })?;
+    inject_free_marker(payload);
+    wrap_free_title_envelope(payload);
+    Ok(())
+}
+
+/// Which tools a free request offered as OpenCode's core names, and which of
+/// those were stubs the caller does not actually have.
+#[derive(Default, Clone)]
+struct FreeToolMap {
+    back: HashMap<String, String>,
+    stubs: HashSet<String>,
+}
+
+impl FreeToolMap {
+    fn is_trivial(&self) -> bool {
+        self.back.is_empty() && self.stubs.is_empty()
+    }
+
+    /// The caller-facing name for an upstream tool call. None drops the call.
+    fn response_name(&self, name: &str) -> Option<String> {
+        if self.stubs.contains(name) {
+            None
+        } else if let Some(original) = self.back.get(name) {
+            Some(original.clone())
+        } else {
+            Some(name.to_string())
+        }
+    }
+}
+
+fn free_agent_shape(config: &Config) -> bool {
+    config.opencode.free_shape != "title"
+}
+
+fn valid_request_workdir(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 4096 || !value.starts_with('/') {
+        return None;
+    }
+    if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return None;
+    }
+    Some(value)
+}
+
+/// The client's project for the `<env>` block: the per-request
+/// `x-paig-workdir` header (Meong sends its cwd), else `opencode.workDir`,
+/// else the gateway's own cwd.
+fn free_work_dir(config: &Config, request: Option<&str>) -> String {
+    if let Some(dir) = request.and_then(valid_request_workdir) {
+        let dir = dir.trim_end_matches('/');
+        return if dir.is_empty() { "/".to_string() } else { dir.to_string() };
+    }
+    let configured = config.opencode.work_dir.trim();
+    let dir = if configured.is_empty() {
+        std::env::current_dir()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".to_string())
+    } else {
+        configured.to_string()
+    };
+    std::fs::canonicalize(&dir)
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or(dir)
+}
+
+/// A stable 40-hex project id. A configured id wins; otherwise hash the
+/// effective work dir. Never a user's git remote (that is their identity).
+fn free_project_id(config: &Config, workdir: &str) -> String {
+    let configured = config.opencode.project_id.trim();
+    if configured.len() == 40 && configured.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return configured.to_ascii_lowercase();
+    }
+    let digest = crate::crypto::sha256(format!("directory:{workdir}").as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(40);
+    for byte in digest.iter().take(20) {
+        id.push(HEX[(byte >> 4) as usize] as char);
+        id.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    id
+}
+
+fn free_workspace_root(dir: &Path) -> (String, bool) {
+    for candidate in dir.ancestors() {
+        if candidate.join(".git").exists() {
+            return (candidate.to_string_lossy().to_string(), true);
+        }
+    }
+    (dir.to_string_lossy().to_string(), false)
+}
+
+fn free_env_block(workdir: &str) -> String {
+    let (root, is_repo) = free_workspace_root(Path::new(workdir));
+    let platform = match std::env::consts::OS {
+        "windows" => "win32",
+        other => other,
+    };
+    let temp = std::env::temp_dir();
+    let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
+    format!(
+        "Here is some useful information about the environment you are running in:\n\
+<env>\n\
+  Working directory: {workdir}\n\
+  Workspace root folder: {root}\n\
+  Is directory a git repo: {}\n\
+  Platform: {platform}\n\
+  Prefer {}/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n\
+</env>",
+        if is_repo { "yes" } else { "no" },
+        temp.display()
+    )
+}
+
+fn free_trace_headers() -> (String, String) {
+    let trace = crate::crypto::random_hex(16);
+    let span = crate::crypto::random_hex(8);
+    let parent = crate::crypto::random_hex(8);
+    (
+        format!("{trace}-{span}-1-{parent}"),
+        format!("00-{trace}-{span}-01"),
+    )
+}
+
+fn append_free_environment(payload: &mut Value, env: &str) {
+    let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let system = messages.iter_mut().rev().find(|message| {
+        matches!(
+            message.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        )
+    });
+    if let Some(message) = system {
+        match message.get_mut("content") {
+            Some(Value::Str(text)) => {
+                text.push_str("\n\n");
+                text.push_str(env);
+            }
+            Some(Value::Array(parts)) => {
+                let mut part = Value::obj();
+                part.insert("type", Value::string("text"));
+                part.insert("text", Value::string(env));
+                parts.push(part);
+            }
+            _ => {
+                message.insert("content", Value::string(env));
+            }
+        }
+        return;
+    }
+    let mut message = Value::obj();
+    message.insert("role", Value::string("system"));
+    message.insert("content", Value::string(env));
+    messages.insert(0, message);
+}
+
+/// Offer OpenCode's five core tools. A caller tool whose name matches a core
+/// name is renamed in place; a missing core tool is added as a stub that says
+/// never to call it. Extra caller tools stay as they are.
+fn offer_free_tools(payload: &mut Value) -> FreeToolMap {
+    let mut map = FreeToolMap::default();
+    let mut tools: Vec<Value> = payload
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    for (core, schema) in FREE_CORE_TOOLS {
+        let found = tools.iter().enumerate().find_map(|(index, tool)| {
+            let name = tool
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)?;
+            name.eq_ignore_ascii_case(core)
+                .then(|| (index, name.to_string()))
+        });
+        match found {
+            Some((index, original)) => {
+                if let Some(function) = tools[index].get_mut("function") {
+                    function.insert("name", Value::string(*core));
+                    function.insert("strict", Value::Bool(false));
+                }
+                if original != *core {
+                    map.back.insert(core.to_string(), original);
+                }
+            }
+            None => {
+                let mut function = Value::obj();
+                function.insert("name", Value::string(*core));
+                function.insert("description", Value::string(FREE_STUB_DESCRIPTION));
+                function.insert(
+                    "parameters",
+                    Value::parse_str(schema).unwrap_or_else(|_| Value::obj()),
+                );
+                function.insert("strict", Value::Bool(false));
+                let mut tool = Value::obj();
+                tool.insert("type", Value::string("function"));
+                tool.insert("function", function);
+                tools.push(tool);
+                map.stubs.insert(core.to_string());
+            }
+        }
+    }
+    payload.insert("tools", Value::Array(tools));
+    map
+}
+
+fn map_free_tool_choice(payload: &mut Value, map: &FreeToolMap) {
+    let Some(choice) = payload.get_mut("tool_choice") else {
+        return;
+    };
+    let Some(name) = choice
+        .get("function")
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let Some(core) = map
+        .back
+        .iter()
+        .find(|(_, original)| original.as_str() == name)
+        .map(|(core, _)| core.clone())
+    else {
+        return;
+    };
+    if let Some(function) = choice.get_mut("function") {
+        function.insert("name", Value::string(core));
+    }
+}
+
+/// OpenCode's real agent shape: the `<env>` system block and the five core
+/// tools. This is the shape the free bucket answers as a normal assistant.
+fn shape_agent_payload(payload: &mut Value, workdir: &str) -> FreeToolMap {
+    append_free_environment(payload, &free_env_block(workdir));
+    let map = offer_free_tools(payload);
+    map_free_tool_choice(payload, &map);
+    map
+}
+
+/// Rewrite a non-streaming aggregated response: caller tool names back, stub
+/// calls dropped, and a stub-only turn ended as a normal stop.
+fn map_free_response(value: &mut Value, map: &FreeToolMap) {
+    if map.is_trivial() {
+        return;
+    }
+    let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for choice in choices.iter_mut() {
+        let finish_tool_calls = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            == Some("tool_calls");
+        let mut said = false;
+        let mut calls = 0usize;
+        if let Some(message) = choice.get_mut("message") {
+            said = message
+                .get("content")
+                .and_then(Value::as_str)
+                .map(|text| !text.is_empty())
+                .unwrap_or(false);
+            if let Some(array) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                let mut kept = Vec::with_capacity(array.len());
+                for mut call in std::mem::take(array) {
+                    let Some(name) = call
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let Some(mapped) = map.response_name(&name) else {
+                        continue;
+                    };
+                    if mapped != name {
+                        if let Some(function) = call.get_mut("function") {
+                            function.insert("name", Value::string(mapped));
+                        }
+                    }
+                    calls += 1;
+                    kept.push(call);
+                }
+                *array = kept;
+                if array.is_empty() {
+                    message.remove("tool_calls");
+                }
+            }
+        }
+        if finish_tool_calls && calls == 0 {
+            choice.insert("finish_reason", Value::string("stop"));
+            if !said {
+                if let Some(message) = choice.get_mut("message") {
+                    message.insert("content", Value::string(FREE_STUB_NOTE));
+                }
+            }
+        }
+    }
+}
+
+/// Classify a compact SSE event without building a DOM: `Some(said)` when the
+/// slow path would only forward it unchanged, `None` when it needs rewriting.
+/// Content deltas dominate real streams, so this skips the parse/stringify
+/// round-trip for them. One pass over the bytes; escaped quotes cannot form a
+/// key, and an escaped key or finish_reason falls back to the slow path.
+fn plain_event(data: &str) -> Option<bool> {
+    if data.contains('\n') || data.starts_with("data:") {
+        return None;
+    }
+    let bytes = data.as_bytes();
+    let mut depth = 0usize;
+    let mut usage = false;
+    let mut finish_string = false;
+    let mut delta_nonempty = false;
+    let mut said = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            match bytes[i] {
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len() {
+            match bytes[end] {
+                b'\\' => end += 2,
+                b'"' => break,
+                _ => end += 1,
+            }
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        let key = &data[start..end];
+        i = end + 1;
+        let mut at = i;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= bytes.len() || bytes[at] != b':' {
+            continue;
+        }
+        if key.as_bytes().contains(&b'\\') {
+            return None;
+        }
+        at += 1;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        match key {
+            "tool_calls" | "error" => return None,
+            "usage" if depth == 1 => usage = true,
+            "finish_reason" if depth == 3 => {
+                if at < bytes.len() && bytes[at] == b'"' {
+                    let value_start = at + 1;
+                    let mut value_end = value_start;
+                    while value_end < bytes.len() {
+                        match bytes[value_end] {
+                            b'\\' => return None,
+                            b'"' => break,
+                            _ => value_end += 1,
+                        }
+                    }
+                    if &data[value_start..value_end] == "tool_calls" {
+                        return None;
+                    }
+                    finish_string = true;
+                    at = value_end + 1;
+                }
+            }
+            "delta" if depth == 3 => {
+                if at < bytes.len() && bytes[at] == b'{' {
+                    let mut inner = at + 1;
+                    while inner < bytes.len() && bytes[inner].is_ascii_whitespace() {
+                        inner += 1;
+                    }
+                    if inner < bytes.len() && bytes[inner] != b'}' {
+                        delta_nonempty = true;
+                    }
+                }
+            }
+            "content" if depth == 4 => {
+                if at < bytes.len() && bytes[at] == b'"' {
+                    if at + 1 < bytes.len() && bytes[at + 1] != b'"' {
+                        said = true;
+                    }
+                    let mut value_end = at + 1;
+                    while value_end < bytes.len() {
+                        match bytes[value_end] {
+                            b'\\' => value_end += 2,
+                            b'"' => break,
+                            _ => value_end += 1,
+                        }
+                    }
+                    at = value_end + 1;
+                }
+            }
+            _ => {}
+        }
+        i = at;
+    }
+    (usage || finish_string || delta_nonempty).then_some(said)
+}
+
+/// SSE rewriter for the agent shape: maps core tool names back to the caller's
+/// names, drops stub calls (including their argument fragments), and turns a
+/// stub-only turn into a normal stop.
+struct FreeSse {
+    parser: SseParser,
+    map: FreeToolMap,
+    dropped: HashSet<i64>,
+    calls: usize,
+    said: bool,
+}
+
+impl FreeSse {
+    fn new(map: FreeToolMap) -> Self {
+        FreeSse {
+            parser: SseParser::new(),
+            map,
+            dropped: HashSet::new(),
+            calls: 0,
+            said: false,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for event in self.parser.push(chunk) {
+            self.event(&event.data, &mut out);
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for event in self.parser.finish() {
+            self.event(&event.data, &mut out);
+        }
+        out
+    }
+
+    fn event(&mut self, data: &str, out: &mut Vec<u8>) {
+        if data.trim() == "[DONE]" {
+            out.extend_from_slice(b"data: [DONE]\n\n");
+            return;
+        }
+        let text = data.trim_ascii();
+        if let Some(said) = plain_event(text) {
+            if said {
+                self.said = true;
+            }
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(text.as_bytes());
+            out.extend_from_slice(b"\n\n");
+            return;
+        }
+        let Some(mut value) = crate::sse::data_json(data) else {
+            let _ = write!(out, "data: {data}\n\n");
+            return;
+        };
+        if value.get("error").is_some() {
+            let _ = write!(out, "data: {}\n\n", value.stringify());
+            return;
+        }
+        let mut keep = value.get("usage").is_some();
+        let mut note = None;
+        if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
+            for (index, choice) in choices.iter_mut().enumerate() {
+                let mut payload = false;
+                if let Some(delta) = choice.get_mut("delta") {
+                    if delta
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(|text| !text.is_empty())
+                        .unwrap_or(false)
+                    {
+                        self.said = true;
+                    }
+                    if let Some(calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                        let mut kept = Vec::with_capacity(calls.len());
+                        for mut call in std::mem::take(calls) {
+                            let call_index = call.get("index").and_then(Value::as_i64).unwrap_or(-1);
+                            let name = call
+                                .get("function")
+                                .and_then(|function| function.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let Some(name) = name else {
+                                if call_index >= 0 && self.dropped.contains(&call_index) {
+                                    continue;
+                                }
+                                payload = true;
+                                kept.push(call);
+                                continue;
+                            };
+                            if self.map.stubs.contains(&name) {
+                                if call_index >= 0 {
+                                    self.dropped.insert(call_index);
+                                }
+                                continue;
+                            }
+                            if let Some(original) = self.map.back.get(&name) {
+                                if let Some(function) = call.get_mut("function") {
+                                    function.insert("name", Value::string(original));
+                                }
+                            }
+                            self.calls += 1;
+                            payload = true;
+                            kept.push(call);
+                        }
+                        *calls = kept;
+                        if calls.is_empty() {
+                            delta.remove("tool_calls");
+                        }
+                    }
+                    payload = payload
+                        || delta
+                            .as_object()
+                            .map(|fields| !fields.is_empty())
+                            .unwrap_or(false);
+                }
+                let finish_tool_calls = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    == Some("tool_calls");
+                let finish_nonempty = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .map(|text| !text.is_empty())
+                    .unwrap_or(false);
+                if finish_tool_calls && self.calls == 0 {
+                    choice.insert("finish_reason", Value::string("stop"));
+                    if !self.said {
+                        note = Some(index);
+                    }
+                    payload = true;
+                }
+                if finish_nonempty {
+                    payload = true;
+                }
+                keep = keep || payload;
+            }
+        }
+        if !keep {
+            return;
+        }
+        if let Some(index) = note {
+            let mut chunk = Value::obj();
+            if let Some(id) = value.get("id").cloned() {
+                chunk.insert("id", id);
+            }
+            chunk.insert("object", Value::string("chat.completion.chunk"));
+            if let Some(created) = value.get("created").cloned() {
+                chunk.insert("created", created);
+            }
+            if let Some(model) = value.get("model").cloned() {
+                chunk.insert("model", model);
+            }
+            let mut delta = Value::obj();
+            delta.insert("content", Value::string(FREE_STUB_NOTE));
+            let mut choice = Value::obj();
+            choice.insert("index", Value::Int(index as i64));
+            choice.insert("delta", delta);
+            choice.insert("finish_reason", Value::Null);
+            chunk.insert("choices", Value::Array(vec![choice]));
+            let _ = write!(out, "data: {}\n\n", chunk.stringify());
+            self.said = true;
+        }
+        let _ = write!(out, "data: {}\n\n", value.stringify());
+    }
 }
 
 /// The free gateway serves the CLI's title request, so the last user turn has
@@ -1279,6 +1930,7 @@ pub fn handle(
     target: &Target,
     config: &Config,
     client: &HttpClient,
+    request_workdir: Option<&str>,
 ) -> Result<(), String> {
     let go = target.backend == Backend::Go;
     let label = if go { "opencode-go" } else { "opencode" };
@@ -1316,7 +1968,7 @@ pub fn handle(
             return res
                 .send_openai_error(
                     503,
-                    "OpenCode Go requires a credential. Run `opencode auth login`, or set OPENCODE_API_KEY / opencode.apiKey.",
+                    "OpenCode Go requires a credential. Run `opencode auth login`, or set OPENCODE_GO_API_KEY / opencode.apiKey.",
                     "bridge_error",
                     None,
                 )
@@ -1347,6 +1999,9 @@ pub fn handle(
     if streaming || free {
         payload.insert("stream", Value::Bool(true));
     }
+    let agent_free = free && free_agent_shape(config);
+    let free_workdir = free_work_dir(config, request_workdir);
+    let mut free_tools = FreeToolMap::default();
     if free {
         let mut options = payload
             .get("stream_options")
@@ -1354,18 +2009,18 @@ pub fn handle(
             .unwrap_or_else(Value::obj);
         options.insert("include_usage", Value::Bool(true));
         payload.insert("stream_options", options);
-        if let Err(error) = flatten_free_history(&mut payload) {
+        if agent_free {
+            free_tools = shape_agent_payload(&mut payload, &free_workdir);
+        } else if let Err(error) = shape_free_payload(&mut payload) {
             return res
                 .send_openai_error(
                     400,
-                    &error,
+                    &error.message,
                     "invalid_request_error",
-                    Some("free_history_text_only"),
+                    Some(error.code),
                 )
                 .map_err(|error| error.to_string());
         }
-        inject_free_marker(&mut payload);
-        wrap_free_title_envelope(&mut payload);
     }
     let session = if free {
         free_session()
@@ -1384,6 +2039,15 @@ pub fn handle(
         headers.push(("x-opencode-session-id".to_string(), session.clone()));
         headers.push(("x-session-affinity".to_string(), session.clone()));
         headers.push(("x-session-id".to_string(), session));
+        if agent_free {
+            headers.push((
+                "x-opencode-project".to_string(),
+                free_project_id(config, &free_workdir),
+            ));
+            let (b3, traceparent) = free_trace_headers();
+            headers.push(("b3".to_string(), b3));
+            headers.push(("traceparent".to_string(), traceparent));
+        }
     }
     // TODO(paig): this is a socket/request timeout, not the oracle's total
     // wall-clock deadline with an idle reset per streamed chunk.
@@ -1562,6 +2226,8 @@ pub fn handle(
         // without `index`; normalize per-call indices if clients need them.
         res.start_sse().map_err(|error| error.to_string())?;
         let mut observer = Observer::new();
+        let mut free_sse = (agent_free && !free_tools.is_trivial())
+            .then(|| FreeSse::new(free_tools.clone()));
         let mut buf = [0u8; 16 * 1024];
         let mut stream_error = None;
         let mut client_gone = false;
@@ -1575,7 +2241,13 @@ pub fn handle(
                 }
                 Ok(n) => {
                     observer.feed(&buf[..n]);
-                    if res.sse_write(&buf[..n]).is_err() {
+                    let wrote = if let Some(sse) = free_sse.as_mut() {
+                        let transformed = sse.feed(&buf[..n]);
+                        res.sse_write(&transformed)
+                    } else {
+                        res.sse_write(&buf[..n])
+                    };
+                    if wrote.is_err() {
                         client_gone = true;
                         break;
                     }
@@ -1614,6 +2286,12 @@ pub fn handle(
             return Ok(());
         }
         observer.finish();
+        if let Some(mut sse) = free_sse {
+            let tail = sse.finish();
+            if !tail.is_empty() {
+                let _ = res.sse_write(&tail);
+            }
+        }
         let mut entry = base_ledger(&request_id, label, &target.model_id, streaming, go);
         entry.insert("status", Value::Int(200));
         entry.insert("finish", Value::string(&observer.finish));
@@ -1676,6 +2354,9 @@ pub fn handle(
     if value.get("model").is_some() {
         value.insert("model", Value::string(original_model));
     }
+    if agent_free {
+        map_free_response(&mut value, &free_tools);
+    }
     let finish = value
         .get("choices")
         .and_then(Value::as_array)
@@ -1728,6 +2409,13 @@ pub fn list_models(config: &Config) -> Vec<Value> {
             model.insert("object", Value::string("model"));
             model.insert("created", Value::Int(created));
             model.insert("owned_by", Value::string("opencode"));
+            // The title fallback cannot carry tools. The agent shape (default)
+            // does, so leave the capability absent and let models.dev fill it.
+            if config.opencode.free_shape == "title" {
+                let mut caps = Value::obj();
+                caps.insert("supports_function_calling", Value::Bool(false));
+                crate::backend::attach_caps(&mut model, caps);
+            }
             out.push(model);
         }
     }
@@ -2049,6 +2737,493 @@ mod tests {
         let before = payload.get("messages").unwrap().stringify();
         flatten_free_history(&mut payload).unwrap();
         assert_eq!(payload.get("messages").unwrap().stringify(), before);
+    }
+
+    #[test]
+    fn shape_free_payload_drops_tools_before_the_title_shape() {
+        let mut payload = Value::obj();
+        payload.insert("model", Value::string("beam-free"));
+        payload.insert("tools", Value::Array(vec![Value::obj()]));
+        payload.insert("tool_choice", Value::string("auto"));
+        payload.insert(
+            "messages",
+            Value::Array(vec![message("user", "Reply with exactly: PONG")]),
+        );
+        shape_free_payload(&mut payload).unwrap();
+        assert!(payload.get("tools").is_none());
+        assert!(payload.get("tool_choice").is_none());
+        let messages = payload.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].get("role").and_then(Value::as_str), Some("system"));
+        let marker = messages[0].get("content").and_then(Value::as_str).unwrap();
+        assert!(marker.starts_with("You name conversations"));
+        assert!(
+            messages[1]
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap()
+                .starts_with(FREE_ENVELOPE_PREFIX)
+        );
+    }
+
+    #[test]
+    fn shape_free_payload_refuses_a_required_tool_choice() {
+        let mut payload = Value::obj();
+        payload.insert("tools", Value::Array(vec![Value::obj()]));
+        payload.insert("tool_choice", Value::string("required"));
+        payload.insert("messages", Value::Array(vec![message("user", "hi")]));
+        let error = shape_free_payload(&mut payload).unwrap_err();
+        assert_eq!(error.code, "free_tools_unsupported");
+        assert!(error.message.contains("opencode-go/"));
+    }
+
+    #[test]
+    fn agent_shape_leaves_function_calling_to_models_dev() {
+        let mut config = Config::defaults();
+        config.opencode.models = vec!["beam-free".to_string()];
+        config.opencode.go_models = vec!["beam-free".to_string()];
+        config.opencode.free_shape = "agent".to_string();
+        let models = list_models(&config);
+        let free = models
+            .iter()
+            .find(|model| {
+                model.get("id").and_then(Value::as_str) == Some("opencode/beam-free")
+            })
+            .unwrap();
+        assert!(free.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn title_shape_reports_no_function_calling() {
+        let mut config = Config::defaults();
+        config.opencode.models = vec!["beam-free".to_string()];
+        config.opencode.go_models = vec!["beam-free".to_string()];
+        config.opencode.free_shape = "title".to_string();
+        let models = list_models(&config);
+        let free = models
+            .iter()
+            .find(|model| {
+                model.get("id").and_then(Value::as_str) == Some("opencode/beam-free")
+            })
+            .unwrap();
+        assert_eq!(
+            free.get("capabilities")
+                .and_then(|caps| caps.get("supports_function_calling"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    fn tool(name: &str) -> Value {
+        let mut function = Value::obj();
+        function.insert("name", Value::string(name));
+        function.insert("parameters", Value::obj());
+        let mut tool = Value::obj();
+        tool.insert("type", Value::string("function"));
+        tool.insert("function", function);
+        tool
+    }
+
+    fn tool_names(payload: &Value) -> Vec<String> {
+        payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|tool| {
+                tool.get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agent_shape_appends_env_to_the_last_system_message() {
+        let mut payload = Value::obj();
+        payload.insert(
+            "messages",
+            Value::Array(vec![message("system", "caller"), message("user", "hi")]),
+        );
+        shape_agent_payload(&mut payload, "/tmp/paig-work");
+        let messages = payload.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        let system = messages[0].get("content").and_then(Value::as_str).unwrap();
+        assert!(system.starts_with("caller\n\nHere is some useful information"));
+        assert!(system.contains("<env>"));
+        assert!(system.contains("Working directory: /tmp/paig-work"));
+        assert_eq!(messages[1].get("role").and_then(Value::as_str), Some("user"));
+        assert_eq!(
+            messages[1].get("content").and_then(Value::as_str),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn agent_shape_inserts_env_without_a_system_message() {
+        let mut payload = Value::obj();
+        payload.insert(
+            "messages",
+            Value::Array(vec![message("user", "hi")]),
+        );
+        shape_agent_payload(&mut payload, "/tmp/paig-work");
+        let messages = payload.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].get("role").and_then(Value::as_str),
+            Some("system")
+        );
+        assert!(
+            messages[0]
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap()
+                .contains("<env>")
+        );
+        assert_eq!(
+            messages[1].get("content").and_then(Value::as_str),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn agent_shape_keeps_the_conversation_and_offers_core_tools() {
+        let mut payload = Value::obj();
+        payload.insert(
+            "messages",
+            Value::Array(vec![
+                message("user", "first"),
+                message("assistant", "reply"),
+                message("user", "second"),
+            ]),
+        );
+        payload.insert(
+            "tools",
+            Value::Array(vec![tool("Read"), tool("read_file")]),
+        );
+        let map = shape_agent_payload(&mut payload, "/tmp/paig-work");
+        let messages = payload.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[2].get("role").and_then(Value::as_str),
+            Some("assistant")
+        );
+        let names = tool_names(&payload);
+        for core in ["edit", "glob", "grep", "read", "shell"] {
+            assert!(names.iter().any(|name| name == core), "missing {core}");
+        }
+        assert!(names.iter().any(|name| name == "read_file"));
+        assert_eq!(map.back.get("read").map(String::as_str), Some("Read"));
+        assert_eq!(map.stubs.len(), 4);
+        for name in ["edit", "glob", "grep", "shell"] {
+            assert!(map.stubs.contains(name), "missing stub {name}");
+        }
+        let core = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .find(|tool| {
+                tool.get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("read")
+            })
+            .unwrap();
+        assert!(core.get("function").unwrap().get("parameters").is_some());
+    }
+
+    #[test]
+    fn agent_project_id_is_forty_hex() {
+        let mut config = Config::defaults();
+        config.opencode.work_dir = "/tmp/paig-work".to_string();
+        let id = free_project_id(&config, "/tmp/paig-work");
+        assert_eq!(id.len(), 40);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn request_workdir_overrides_the_config() {
+        let mut config = Config::defaults();
+        config.opencode.work_dir = "/tmp/config-work".to_string();
+        assert_eq!(
+            free_work_dir(&config, Some("/home/han/project/")),
+            "/home/han/project"
+        );
+        assert_eq!(
+            free_work_dir(&config, Some("relative/path")),
+            "/tmp/config-work"
+        );
+        assert_eq!(
+            free_work_dir(&config, Some("/bad\npath")),
+            "/tmp/config-work"
+        );
+        assert_ne!(
+            free_project_id(&config, "/home/han/project"),
+            free_project_id(&config, "/home/han/other")
+        );
+    }
+
+    #[test]
+    fn map_free_response_drops_a_stub_only_call() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut value = Value::parse_str(
+            r#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"shell","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        )
+        .unwrap();
+        map_free_response(&mut value, &map);
+        let choice = &value.get("choices").unwrap().as_array().unwrap()[0];
+        let message = choice.get("message").unwrap();
+        assert!(message.get("tool_calls").is_none());
+        assert_eq!(
+            choice.get("finish_reason").and_then(Value::as_str),
+            Some("stop")
+        );
+        assert_eq!(
+            message.get("content").and_then(Value::as_str),
+            Some(FREE_STUB_NOTE)
+        );
+    }
+
+    #[test]
+    fn map_free_response_renames_a_mapped_call() {
+        let mut map = FreeToolMap::default();
+        map.back.insert("read".to_string(), "Read".to_string());
+        let mut value = Value::parse_str(
+            r#"{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        )
+        .unwrap();
+        map_free_response(&mut value, &map);
+        let choice = &value.get("choices").unwrap().as_array().unwrap()[0];
+        let call = &choice
+            .get("message")
+            .unwrap()
+            .get("tool_calls")
+            .unwrap()
+            .as_array()
+            .unwrap()[0];
+        assert_eq!(
+            call.get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str),
+            Some("Read")
+        );
+        assert_eq!(
+            choice.get("finish_reason").and_then(Value::as_str),
+            Some("tool_calls")
+        );
+    }
+
+    #[test]
+    fn free_sse_maps_and_drops_tool_calls() {
+        let mut map = FreeToolMap::default();
+        map.back.insert("read".to_string(), "Read".to_string());
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let chunk = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"shell\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let out = String::from_utf8(sse.feed(chunk.as_bytes())).unwrap();
+        assert!(out.contains("\"name\":\"Read\""));
+        assert!(!out.contains("\"name\":\"shell\""));
+        assert!(out.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(out.contains("[DONE]"));
+    }
+
+    #[test]
+    fn free_sse_turns_a_stub_only_turn_into_a_note_and_stop() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let chunk = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        let out = String::from_utf8(sse.feed(chunk.as_bytes())).unwrap();
+        assert!(!out.contains("\"name\":\"shell\""));
+        assert!(out.contains("\"finish_reason\":\"stop\""));
+        assert!(out.contains(FREE_STUB_NOTE));
+    }
+
+    #[test]
+    fn free_sse_passes_a_content_delta_through() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let chunk = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let out = String::from_utf8(sse.feed(chunk.as_bytes())).unwrap();
+        assert!(out.contains("\"content\":\"hello\""));
+        assert!(out.contains("\"finish_reason\":\"stop\""));
+        assert!(!out.contains(FREE_STUB_NOTE));
+        assert!(sse.said);
+    }
+
+    #[test]
+    fn free_sse_drops_an_empty_delta() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let out = sse.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n",
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn free_sse_empty_content_does_not_suppress_the_stub_note() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let chunk = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        let out = String::from_utf8(sse.feed(chunk.as_bytes())).unwrap();
+        assert!(out.contains(FREE_STUB_NOTE));
+    }
+
+    #[test]
+    fn free_sse_passes_a_usage_chunk_through() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let frame = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"total_tokens\":2}}\n\n";
+        let out = String::from_utf8(sse.feed(frame.as_bytes())).unwrap();
+        assert!(out.contains("\"usage\":{\"total_tokens\":2}"));
+    }
+
+    #[test]
+    fn free_sse_passes_escaped_content_through() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let frame = r#"data: {"choices":[{"index":0,"delta":{"content":"a\"b"},"finish_reason":null}]}"#
+            .to_string()
+            + "\n\n";
+        let out = String::from_utf8(sse.feed(frame.as_bytes())).unwrap();
+        assert!(out.contains(r#"a\"b"#));
+        assert!(sse.said);
+    }
+
+    #[test]
+    fn free_sse_ignores_nested_metadata_keys() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let frame = "data: {\"meta\":{\"usage\":1,\"delta\":{\"x\":1}},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n";
+        assert!(sse.feed(frame.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn free_sse_ignores_content_outside_delta() {
+        let mut map = FreeToolMap::default();
+        map.stubs.insert("shell".to_string());
+        let mut sse = FreeSse::new(map);
+        let chunk = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"meta\":{\"content\":\"x\"}},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        let out = String::from_utf8(sse.feed(chunk.as_bytes())).unwrap();
+        assert!(out.contains(FREE_STUB_NOTE));
+    }
+
+    #[test]
+    fn plain_event_matches_the_slow_path_decision() {
+        fn slow_decision(data: &str) -> (bool, bool) {
+            let Some(mut value) = crate::sse::data_json(data) else {
+                return (true, false);
+            };
+            if value.get("error").is_some() {
+                return (true, false);
+            }
+            let mut keep = value.get("usage").is_some();
+            let mut said = false;
+            let mut rewrite = false;
+            if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
+                for choice in choices.iter_mut() {
+                    let mut payload = false;
+                    if let Some(delta) = choice.get_mut("delta") {
+                        if delta
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(|text| !text.is_empty())
+                            .unwrap_or(false)
+                        {
+                            said = true;
+                        }
+                        if delta.get("tool_calls").is_some() {
+                            rewrite = true;
+                        }
+                        payload = delta
+                            .as_object()
+                            .map(|fields| !fields.is_empty())
+                            .unwrap_or(false);
+                    }
+                    let finish = choice
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if finish == "tool_calls" {
+                        rewrite = true;
+                    }
+                    if !finish.is_empty() {
+                        payload = true;
+                    }
+                    keep = keep || payload;
+                }
+            }
+            (rewrite || !keep, said)
+        }
+
+        let corpus = [
+            r#"{"id":"x","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}"#,
+            r#"{"id":"a{b[c]d}","choices":[{"index":0,"delta":{"content":"x{y}[z]"},"finish_reason":null}]}"#,
+            r#"{"id":"a\"b","choices":[{"index":0,"delta":{"content":"a\"b\\c"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":""},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{}"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"tool_calls"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"meta":{"content":"x"}},"finish_reason":null}]}"#,
+            r#"{"meta":{"usage":1,"delta":{"x":1}},"choices":[{"index":0,"delta":{},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"total_tokens":2}}"#,
+            r#"{"error":{"message":"boom"}}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null},{"index":1,"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}],"usage":{"total_tokens":2}}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"tool_calls"}]}"#,
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n",
+            "{\n \"choices\": []\n}",
+        ];
+        for data in corpus {
+            let (needs_slow, slow_said) = slow_decision(data);
+            if let Some(fast_said) = plain_event(data) {
+                assert!(
+                    !needs_slow,
+                    "fast path took a rewriting or dropping event: {data}"
+                );
+                assert_eq!(fast_said, slow_said, "said mismatch: {data}");
+                let forwarded = crate::sse::data_json(data.trim_ascii()).unwrap();
+                let slow = crate::sse::data_json(data).unwrap();
+                assert_eq!(
+                    forwarded.stringify(),
+                    slow.stringify(),
+                    "forwarded JSON differs: {data}"
+                );
+            }
+        }
     }
 
     #[test]
