@@ -92,7 +92,8 @@ impl App {
         }
 
         if let Some(target) = opencode::opencode_model_id(&model) {
-            let result = opencode::handle(&body, res, &target, &self.config, &self.client);
+            let workdir = req.header("x-paig-workdir");
+            let result = opencode::handle(&body, res, &target, &self.config, &self.client, workdir);
             finish_or_error(res, result);
             return;
         }

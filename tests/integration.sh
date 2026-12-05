@@ -76,7 +76,11 @@ cat > "$TMP/config.json" <<EOF
     "apiKey": "dummy",
     "models": ["test-model"]
   },
-  "opencode": { "freeBaseUrl": "http://127.0.0.1:$MOCK_PORT/v1" },
+  "opencode": {
+    "baseUrl": "http://127.0.0.1:$MOCK_PORT/v1",
+    "freeBaseUrl": "http://127.0.0.1:$MOCK_PORT/v1",
+    "apiKey": "dummy"
+  },
   "kilo": { "baseUrl": "http://127.0.0.1:$MOCK_PORT/v1" },
   "bob": {
     "baseUrl": "http://127.0.0.1:$MOCK_PORT/inference/v1",
@@ -149,9 +153,12 @@ for model_id in ("opencode/beam-free", "opencode-go/beam-free"):
     caps = by_id[model_id]["capabilities"]
     assert caps["context_window"] == 1048576, (model_id, caps)
     assert caps["max_output_tokens"] == 131072, (model_id, caps)
-    assert caps["supports_function_calling"] is True, (model_id, caps)
     assert caps["supports_reasoning"] is True, (model_id, caps)
     assert caps["supports_vision"] is False, (model_id, caps)
+# The agent shape (default) can call tools; the title fallback is the one that
+# reports supports_function_calling false.
+assert by_id["opencode/beam-free"]["capabilities"]["supports_function_calling"] is True
+assert by_id["opencode-go/beam-free"]["capabilities"]["supports_function_calling"] is True
 ' || fail "model capabilities missing or wrong"
 
 stream=$(curl -fsS -N --max-time 10 -H 'content-type: application/json' \
@@ -178,6 +185,15 @@ oc_stream=$(curl -fsS -N --max-time 10 -H 'content-type: application/json' \
     "http://127.0.0.1:$PORT/v1/chat/completions")
 echo "$oc_stream" | grep -q '"content":"open"' || fail "OpenCode stream text"
 echo "$oc_stream" | grep -q '\[DONE\]' || fail "OpenCode stream terminator"
+
+# The Go route must forward tools untouched. The free strip is asserted by the
+# zen mock, which drives the official-shape path (PAIG_ZEN_TEST_FREE=1).
+go_tools=$(curl -fsS -N --max-time 10 -H 'content-type: application/json' \
+    -d '{"model":"opencode-go/beam-free","tools":[{"type":"function","function":{"name":"read_file"}}],"messages":[{"role":"user","content":"tools-probe"}],"stream":true}' \
+    "http://127.0.0.1:$PORT/v1/chat/completions")
+echo "$go_tools" | grep -q '"content":"open"' || fail "OpenCode Go tools text"
+grep -q 'CHAT: model=beam-free tools=True free=False probe=True' "$TMP/mock.log" \
+    || fail "go route dropped tools"
 
 empty_status=$(curl -sS -o "$TMP/empty.json" -w '%{http_code}' --max-time 5 \
     -H 'content-type: application/json' \
@@ -438,6 +454,7 @@ openssl req -x509 -newkey rsa:2048 -nodes \
     >"$TMP/zen-cert.log" 2>&1 || fail "cannot generate zen mock certificate"
 python3 "$ROOT/tests/zen_mock.py" --port "$ZEN_MOCK_PORT" --keep-open \
     --cert "$TMP/zen-cert.pem" --key "$TMP/zen-key.pem" \
+    --workdir "$TMP/zen-work" \
     >"$TMP/zen-mock.log" 2>&1 &
 ZEN_MOCK_PID=$!
 # The mock has no HTTP health route; wait for its LISTENING line.
@@ -472,6 +489,14 @@ import sys
 
 payload = {
     "model": "opencode/beam-free",
+    "tools": [{
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }],
+    "tool_choice": "auto",
     "messages": [{"role": "user", "content": "hi\n" + "x" * 262144}],
 }
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
@@ -479,6 +504,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
 PY
 for i in 1 2 3 4; do
     curl -sS --max-time 20 -H 'content-type: application/json' \
+        -H "x-paig-workdir: $TMP/zen-work" \
         --data-binary @"$TMP/zen-request.json" \
         "http://127.0.0.1:$ZEN_PAIG_PORT/v1/chat/completions" \
         >"$TMP/zen-reply-$i.json" &

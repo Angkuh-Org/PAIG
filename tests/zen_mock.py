@@ -76,6 +76,9 @@ TRANSPORT_HEADERS = [
     "accept",
     "accept-encoding",
     "content-length",
+    "b3",
+    "traceparent",
+    "x-opencode-project",
 ]
 STRICT_ORDER = [
     "authorization",
@@ -91,6 +94,9 @@ STRICT_ORDER = [
     "host",
     "accept-encoding",
     "content-length",
+    "b3",
+    "traceparent",
+    "x-opencode-project",
 ]
 
 SESSION_RE = r"^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$"
@@ -196,6 +202,25 @@ def evaluate(args, request_line, headers, flat, body, pipelined, marker, correct
         and len(content) > len(args.envelope_prefix) + len(args.envelope_suffix)
         for content in users
     )
+    tools = parsed.get("tools") if isinstance(parsed, dict) else None
+    tools = tools if isinstance(tools, list) else []
+    core_names = {"edit", "glob", "grep", "read", "shell"}
+    offered = {}
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(function, dict) and isinstance(function.get("name"), str):
+            offered[function["name"]] = function
+    core_tools_ok = core_names <= set(offered) and all(
+        isinstance(offered.get(name, {}).get("parameters"), dict)
+        and bool(offered[name]["parameters"])
+        for name in core_names
+    )
+    env_ok = (
+        "<env>" in system_text
+        and "Working directory:" in system_text
+        and "</env>" in system_text
+    )
+    project = flat.get("x-opencode-project", "")
     session = flat.get("x-opencode-session", "")
     session_equal = all(
         flat.get(name) == session for name in
@@ -228,9 +253,11 @@ def evaluate(args, request_line, headers, flat, body, pipelined, marker, correct
         "content_type_json": flat.get("content-type", "").startswith("application/json"),
         "host_opencode": host == args.expected_host,
         "content_length_matches": content_length_ok,
-        "marker_present": marker in system_text,
-        "correction_present": correction in system_text,
-        "envelope_present": envelope_ok,
+        "env_present": env_ok,
+        "core_tools_present": core_tools_ok,
+        "project_id_format": bool(re.match(r"^[0-9a-f]{40}$", project)),
+        "no_title_marker": marker not in system_text,
+        "no_envelope": not envelope_ok,
         "stream_true": isinstance(parsed, dict) and parsed.get("stream") is True,
         "include_usage": isinstance(parsed, dict)
         and parsed.get("stream_options", {}).get("include_usage") is True,
@@ -241,6 +268,8 @@ def evaluate(args, request_line, headers, flat, body, pipelined, marker, correct
         # Informational: exactly the 13-header captured order, extras included.
         "header_order_strict": strict_ok,
     }
+    if args.workdir:
+        checks["env_workdir"] = f"Working directory: {args.workdir}" in system_text
     details = {
         "request_line": request_line,
         "header_order": names,
@@ -249,6 +278,7 @@ def evaluate(args, request_line, headers, flat, body, pipelined, marker, correct
         "user_messages": len(users),
         "messages": len(messages),
         "system_bytes": len(system_text),
+        "tools": sorted(offered),
     }
     return checks, details
 
@@ -407,6 +437,7 @@ def main():
     parser.add_argument("--correction-file")
     parser.add_argument("--envelope-prefix", default=ENVELOPE_PREFIX)
     parser.add_argument("--envelope-suffix", default=ENVELOPE_SUFFIX)
+    parser.add_argument("--workdir", default="")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--keep-open", action="store_true")
     parser.add_argument("--dump-request")

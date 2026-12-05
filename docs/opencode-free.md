@@ -52,12 +52,19 @@ PAIG matches the `opencode/` prefix, checks the bare id against
 
 - `model` becomes the bare id (for example `beam-free`);
 - `stream` is forced to `true`;
-- `stream_options.include_usage` is forced to `true`.
+- `stream_options.include_usage` is forced to `true`;
+- the **agent shape** (default) keeps the caller's tools, adds OpenCode's five
+  core tools, and appends the `<env>` system block (see below). The
+  `opencode.freeShape: "title"` fallback instead strips `tools`/`tool_choice`
+  and returns 400 `free_tools_unsupported` when a tool is forced;
+- `opencode-go/*` is untouched.
 
-### 2. Title-shaped body
+### 2. Title-shaped fallback (`freeShape: "title"`)
 
-The free endpoint serves the CLI's **title** request, not a general chat
-request. PAIG therefore builds the same shape:
+The free endpoint still serves the CLI's **title** request; the
+`opencode.freeShape: "title"` setting builds it. It is not the default, and it
+answers as a title generator rather than a chat assistant. PAIG builds the same
+shape:
 
 - a `system` message containing the exact 1806-character title prompt
   (`FREE_MARKER`) plus a 142-character correction that tells the model to
@@ -75,7 +82,53 @@ request. PAIG therefore builds the same shape:
   ```
 
 Multi-turn history is flattened into one user message; images and tool calls
-are rejected rather than silently dropped.
+are rejected rather than silently dropped. The route cannot carry tools at all,
+so a caller that ignores the capability flag still gets a working text reply:
+PAIG strips `tools`/`tool_choice` instead of forwarding them.
+
+### 2b. The agent shape (default)
+
+The free bucket also serves OpenCode's **real agent request**; PAIG uses this
+shape by default (`opencode.freeShape: "agent"`). It answers normally instead
+of generating a title, and it can return tool calls. Measured 2026-11-17 with
+Bun `fetch` and then live through the C transport:
+
+- headers: `User-Agent: opencode/latest/<2.2.5+>/cli`, `x-opencode-client: cli`,
+  the four session headers, `x-opencode-project` (40 hex), `b3`,
+  `traceparent`, `Accept: */*`;
+- a `system` message carrying OpenCode's `<env>` block
+  (`Working directory`, `Workspace root folder`, `Is directory a git repo`,
+  `Platform`, `Prefer <tmp>/opencode …`);
+- the five core tools by name and with their exact schemas: `edit`, `glob`,
+  `grep`, `read`, `shell` (`bash` is 1.x and is rejected; a tool without
+  parameters gets 403 `FreeTierError`);
+- `stream: true`, `stream_options.include_usage: true`.
+
+PAIG adapts the caller's request:
+
+- **Tools.** The caller's tools are kept. A caller tool whose name matches a
+  core name (case-insensitive) is offered under the lowercase core name and
+  mapped back in the reply. Each missing core tool is added as a stub with
+  OpenCode's exact schema and a "never call" description; a call to a stub is
+  dropped, and a stub-only turn ends as `stop` with a short note. Extra caller
+  tools pass through.
+- **Environment.** The `<env>` block is appended to the last `system` /
+  `developer` message, or a new system message is inserted. The conversation
+  is forwarded as-is: no title marker, no envelope, no history flattening.
+- **Identity.** `x-opencode-project` is `opencode.projectId` when it is 40 hex,
+  otherwise the first 20 bytes of `sha256("directory:" + workDir)` as hex. It
+  is never derived from the user's git remote.
+- **Capabilities.** `/v1/models` leaves `supports_function_calling` unset for
+  `opencode/*` in agent mode; models.dev fills `true` when the model is listed.
+  The title fallback reports `false`.
+
+`opencode.workDir` (or `OPENCODE_WORK_DIR`) is the fallback project for the
+`<env>` block. A client can override it per request with the
+`x-paig-workdir` header (Meong sends its process cwd), so one gateway can
+serve projects in different directories without a restart. When neither is
+set, the gateway's own cwd is used. Do not silently fall back from the agent
+shape to the title shape: a title sent as a chat answer is worse than a 4xx
+with `x-opencode-log-id`.
 
 ### 3. Local session and headers
 
@@ -178,8 +231,11 @@ does not churn sessions.
 |---|---|---|
 | `opencode.freeBaseUrl` | `https://opencode.ai/inference/openai/v1` | free upstream |
 | `opencode.models` | built-in beam-free list | ids allowed under `opencode/` |
+| `opencode.freeShape` / `OPENCODE_FREE_SHAPE` | `agent` | `agent` (real chat + tools) or `title` (fallback) |
+| `opencode.workDir` / `OPENCODE_WORK_DIR` | gateway cwd | fallback `<env>` directory; a request's `x-paig-workdir` header wins (Meong sends its cwd) |
+| `opencode.projectId` / `OPENCODE_PROJECT_ID` | derived 40-hex | `x-opencode-project`; never derive it from the user's git remote |
 | `opencode.version` / `OPENCODE_VERSION` | `2.3.0` | `opencode/latest/<v>/cli` UA |
-| `opencode.bin` / `OPENCODE_BIN` | empty | `opencode` binary used only to export the `opencode-go` credential |
+| `opencode.bin` / `OPENCODE_BIN` | empty | optional `opencode` binary; used for `opencode-go` `auth export` only when no key is configured |
 
 `opencode.zenClient` / `OPENCODE_ZEN_CLIENT` is gone. If an old config still
 sets it, PAIG warns that the key is ignored.
@@ -214,19 +270,32 @@ curl -fsSL https://raw.githubusercontent.com/Angkuh-Org/PAIG/main/install.sh | s
 | Symptom | Cause / fix |
 |---|---|
 | `free transport status read failed` | The in-process C transport did not start or timed out; check the clock, DNS, and TCP 443. There is no helper/CLI fallback. |
-| 429 `FreeUsageLimitError` | Shape mismatch or quota. Check the full marker + envelope; the session rotates once. `Retry-After` counts to UTC midnight, not a retry window. |
+| 429 `FreeUsageLimitError` | Shape mismatch or quota. With `freeShape: "agent"` the request must carry the full agent identity (env block + five core tools + project/trace headers); PAIG builds it. Check `x-opencode-log-id` and the session rotation. `Retry-After` counts to UTC midnight, not a retry window. |
 | Certificate verification failed | Check the clock and that the test-only insecure switch is not enabled against a remote host. |
-| Output is short/title-like | The free route is a title generator being coerced; this is best-effort chat, not a chat-quality guarantee. |
-| `opencode-go/*` asks for a credential | The Go tier still uses `opencode auth export`; only the free path is CLI-free. |
+| Output is short/title-like | Only the `freeShape: "title"` fallback does this. The agent default answers normally; switch with `opencode.freeShape`. |
+| Tool call paths point at the wrong project | Send `x-paig-workdir` with the request (Meong does), or set `opencode.workDir` / `OPENCODE_WORK_DIR`; the gateway's own cwd is only the last fallback. |
+| `opencode-go/*` asks for a credential | Set `OPENCODE_GO_API_KEY` (Zen name: `OPENCODE_ZEN_API_KEY` / `OPENCODE_ZEN_API_KEY_FILE`); `opencode auth export` is only the fallback when no key is configured. |
 
 ## Scope and limits
 
 - **Free only.** `opencode/*` needs no CLI, helper, or Go toolchain.
-  `opencode-go/*` still uses the CLI/`auth export` and a stored credential.
+  `opencode-go/*` uses a key from `OPENCODE_GO_API_KEY` (Zen name:
+  `OPENCODE_ZEN_API_KEY` / `OPENCODE_ZEN_API_KEY_FILE`); the CLI is optional
+  and only a fallback.
 - **No fallback.** The free route is in-process only. A failed handshake,
   transport, or stream is returned as an error.
-- **Best-effort replies.** Every observed free response is title-shaped; the
-  correction makes it answer the user, but wording varies.
+- **Normal replies by default.** The agent shape returns ordinary assistant
+  text and real `tool_calls` with `billing_source: "free"`. The
+  `freeShape: "title"` fallback is the one that answers as a title generator.
+- **Tools are adapted, not passed raw.** The five core tools must keep
+  OpenCode's names and schemas; a caller's matching-name tool is renamed, a
+  missing one becomes a "never call" stub, and stub calls are dropped before
+  they reach the client.
+- **Work directory.** The OpenAI protocol carries no client cwd, so the `<env>`
+  block takes `x-paig-workdir` from the request (Meong sends its process cwd),
+  then `opencode.workDir`, then the gateway cwd. One gateway can serve
+  projects in different directories; the model resolves relative tool paths
+  against that directory.
 - **Quota.** The bucket is shared with the CLI; `Retry-After` is time to UTC
   midnight and does not distinguish a rejected shape from a real quota wall.
 - **Thread cost.** One worker thread plus a request socketpair and a cancel
