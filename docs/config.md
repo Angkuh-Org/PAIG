@@ -52,5 +52,13 @@ routed providers for 24 hours, so a cold request parses a small file instead of 
 payload. Delete that file before running a build older than this cache format; older parsers
 read only part of the compact file.
 
+Command Code's `/provider/v1/models` reports no tool-capability field, and models.dev has no
+entry for newer ids such as `tencent/hy4-flash` or `meta/muse-ember-1.1`. Every CC model
+already catalogued there reports `tool_call: true`, so `/v1/models` fills an absent
+`supports_function_calling` with `true` for `cc/` entries, marked `estimated` because the flag
+is inferred from the route rather than that model's own metadata. An explicit `false` from a
+backend or models.dev is never overwritten. There is no local config switch: opting a model out
+means adding an id check in `apply_cc_function_calling_default` and rebuilding.
+
 Set `modelsDev.url` to `""` in `config.json` to disable the fallback and the outbound request.
 `modelsDev.blocking` is a test-only switch.

@@ -272,6 +272,15 @@ impl App {
                 crate::backend::models_dev::enrich_model(model, md);
             }
         }
+        let mut cc_defaults = 0usize;
+        for model in &mut deduped {
+            if apply_cc_function_calling_default(model) {
+                cc_defaults += 1;
+            }
+        }
+        if cc_defaults > 0 {
+            logi!("cc default supports_function_calling applied to {cc_defaults} models");
+        }
         let mut root = Value::obj();
         root.insert("object", Value::string("list"));
         root.insert("data", Value::Array(deduped));
@@ -284,6 +293,30 @@ fn cc_public_id(id: &str) -> String {
         Some(bare) => format!("cc/{bare}"),
         None => format!("cc/{}", id.trim()),
     }
+}
+
+fn apply_cc_function_calling_default(model: &mut Value) -> bool {
+    let Some(id) = model.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    if !id.starts_with("cc/") {
+        return false;
+    }
+    let mut caps = model
+        .get("capabilities")
+        .cloned()
+        .unwrap_or_else(Value::obj);
+    if caps.get("supports_function_calling").is_some() {
+        return false;
+    }
+    // Command Code's /provider/v1/models carries no capability field, and the
+    // catalog omits newer ids (hy4-flash probe 2026-12-09, muse-ember family).
+    // All 90 catalogued CC models report tool_call true, so an absent flag is
+    // treated as capable; an explicit false from upstream or models.dev wins.
+    caps.insert("supports_function_calling", Value::Bool(true));
+    caps.insert("estimated", Value::Bool(true));
+    model.insert("capabilities", caps);
+    true
 }
 
 fn excluded(config: &Config) -> HashSet<String> {
@@ -341,5 +374,57 @@ pub fn handler(app: Arc<App>) -> impl Fn(&mut Request, &mut Response) + Send + S
         if app.config.debug {
             logi!("request {} {}", req.method, req.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cc_default_fills_absent_flag() {
+        let mut ember = Value::parse_str(r#"{"id":"cc/meta/muse-ember-1.1"}"#).unwrap();
+        assert!(apply_cc_function_calling_default(&mut ember));
+        let caps = ember.get("capabilities").unwrap();
+        assert_eq!(
+            caps.get("supports_function_calling").unwrap().as_bool(),
+            Some(true)
+        );
+
+        let mut hy4 = Value::parse_str(r#"{"id":"cc/tencent/hy4-flash"}"#).unwrap();
+        assert!(apply_cc_function_calling_default(&mut hy4));
+        assert_eq!(
+            hy4.get("capabilities")
+                .unwrap()
+                .get("supports_function_calling")
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn cc_default_keeps_explicit_flag() {
+        let mut explicit = Value::parse_str(
+            r#"{"id":"cc/tencent/hy4-flash","capabilities":{"supports_function_calling":false}}"#,
+        )
+        .unwrap();
+        assert!(!apply_cc_function_calling_default(&mut explicit));
+        assert_eq!(
+            explicit
+                .get("capabilities")
+                .unwrap()
+                .get("supports_function_calling")
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn cc_default_skips_other_routes() {
+        let mut other = Value::parse_str(r#"{"id":"opencode/beam-free"}"#).unwrap();
+        assert!(!apply_cc_function_calling_default(&mut other));
+        assert!(other.get("capabilities").is_none());
     }
 }
